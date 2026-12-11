@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DormantLiquidityHook — proof-of-life / succession (testnet)</title>
+<style>
+  :root { color-scheme: light dark; --bd:#8886; --warn:#b45309; --ok:#15803d; --bad:#b91c1c; }
+  body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 960px; padding: 1rem; line-height: 1.45; }
+  h1 { font-size: 1.4rem; margin-bottom: .2rem; } h2 { font-size: 1.05rem; margin-top: 0; }
+  .sub { opacity: .8; margin-top: 0; }
+  .banner { border: 2px solid var(--warn); border-radius: 8px; padding: .6rem .8rem; margin: .6rem 0; font-weight: 600; }
+  .banner.mock { border-color: var(--bad); background: #b91c1c18; }
+  .banner.real { border-color: var(--ok); background: #15803d18; }
+  section { border: 1px solid var(--bd); border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+  label { display: block; font-size: .85rem; margin: .5rem 0 .15rem; }
+  input, select, textarea { width: 100%; box-sizing: border-box; padding: .45rem; border: 1px solid var(--bd); border-radius: 6px; font: inherit; font-size: .9rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: .6rem 1rem; }
+  button { padding: .5rem .9rem; border-radius: 6px; border: 1px solid var(--bd); cursor: pointer; font: inherit; margin: .5rem .4rem 0 0; }
+  button.primary { font-weight: 700; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .hint { font-size: .82rem; opacity: .8; }
+  .mono, #log, output { font-family: ui-monospace, monospace; font-size: .82rem; word-break: break-all; }
+  #log { white-space: pre-wrap; border: 1px solid var(--bd); border-radius: 8px; padding: .7rem; min-height: 5rem; max-height: 22rem; overflow: auto; }
+  .err { color: var(--bad); } .good { color: var(--ok); }
+  table { border-collapse: collapse; } td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
+</style>
+</head>
+<body>
+<h1>DormantLiquidityHook</h1>
+<p class="sub">Proof-of-life / succession for Uniswap v4 LP positions — register, heartbeat,
+mark dormant, activate succession, pool liveness. Static page, no build step.</p>
+
+<div class="banner">⚠️ TESTNET ONLY · prototype, not audited · never enter a private key or seed phrase here.
+This page only talks to your injected wallet (e.g. MetaMask) and refuses non-testnet chains for writes.</div>
+<div id="modeBanner" class="banner mock">Starting…</div>
+
+<section>
+  <h2>1 · Connection &amp; config</h2>
+  <div class="grid">
+    <div><label for="chain">Testnet</label>
+      <select id="chain">
+        <option value="11155111">Ethereum Sepolia (11155111)</option>
+        <option value="84532">Base Sepolia (84532)</option>
+        <option value="421614">Arbitrum Sepolia (421614)</option>
+        <option value="1301">Unichain Sepolia (1301)</option>
+        <option value="31337">Anvil / local dev (31337)</option>
+      </select></div>
+    <div><label for="hook">Hook contract address (deployed DormantLiquidityHook)</label>
+      <input id="hook" placeholder="0x…" autocomplete="off" spellcheck="false"></div>
+    <div><label for="mockToggle">Mode</label>
+      <select id="mockToggle">
+        <option value="auto">Auto (real if viem CDN + wallet available, else mock)</option>
+        <option value="mock">Force MOCK (simulated, no transactions)</option>
+        <option value="real">Force real (fail if viem/wallet unavailable)</option>
+      </select></div>
+    <div><label for="mockActor">Mock actor address (mock mode only: “who is calling”)</label>
+      <input id="mockActor" value="0x1111111111111111111111111111111111111111" spellcheck="false"></div>
+  </div>
+  <button id="connect" class="primary">Connect wallet</button>
+  <button id="switchChain">Switch wallet to selected testnet</button>
+  <p class="hint" id="walletInfo">Wallet: not connected · viem: loading…</p>
+  <p class="hint">Mock mode is a local simulation with fake hashes and a movable mock clock —
+  it is labelled everywhere and never sends a transaction. Config (chain + hook address only)
+  is kept in localStorage.</p>
+</section>
+
+<section>
+  <h2>2 · Register a position</h2>
+  <p class="hint">PoolKey of the v4 pool (currency0 &lt; currency1 numerically; hooks = this hook).
+  Bounds enforced by the contract: inactivity 30 days–5 years, grace 7 days–1 year,
+  beneficiary ≠ owner and ≠ 0x0. tokenId = v4 PositionManager NFT id, or 0 for registry-only.
+  For NFT transfer on succession you must additionally approve the hook on the PositionManager.</p>
+  <div class="grid">
+    <div><label for="currency0">currency0</label><input id="currency0" placeholder="0x…" spellcheck="false"></div>
+    <div><label for="currency1">currency1</label><input id="currency1" placeholder="0x…" spellcheck="false"></div>
+    <div><label for="fee">fee (uint24, e.g. 3000)</label><input id="fee" type="number" value="3000" min="0" max="16777215"></div>
+    <div><label for="tickSpacing">tickSpacing (int24, e.g. 60)</label><input id="tickSpacing" type="number" value="60"></div>
+    <div><label for="poolHooks">hooks (defaults to hook address)</label><input id="poolHooks" placeholder="0x… (blank = hook)" spellcheck="false"></div>
+    <div><label for="tickLower">tickLower</label><input id="tickLower" type="number" value="-887220"></div>
+    <div><label for="tickUpper">tickUpper</label><input id="tickUpper" type="number" value="887220"></div>
+    <div><label for="salt">salt (bytes32 hex, or blank = zero)</label><input id="salt" placeholder="0x000…0" spellcheck="false"></div>
+    <div><label for="beneficiary">beneficiary</label><input id="beneficiary" placeholder="0x…" spellcheck="false"></div>
+    <div><label for="guardian">guardian (optional, may heartbeat for you)</label><input id="guardian" placeholder="0x… or blank" spellcheck="false"></div>
+    <div><label for="inactivityDays">inactivity period (days, 30–1825)</label><input id="inactivityDays" type="number" value="180" min="30" max="1825"></div>
+    <div><label for="graceDays">grace period (days, 7–365)</label><input id="graceDays" type="number" value="30" min="7" max="365"></div>
+    <div><label for="tokenId">tokenId (0 = registry-only)</label><input id="tokenId" type="number" value="0" min="0"></div>
+  </div>
+  <button id="deriveKey">Derive poolId + positionKey</button>
+  <button id="register" class="primary">Register</button>
+  <p class="mono" id="derived"></p>
+</section>
+
+<section>
+  <h2>3 · Position actions</h2>
+  <label for="positionKey">positionKey (bytes32)</label>
+  <input id="positionKey" placeholder="0x…" spellcheck="false">
+  <div>
+    <button id="lookup">Look up registration</button>
+    <button id="heartbeat" class="primary">Heartbeat (owner/guardian)</button>
+    <button id="markDormant">Mark dormant (anyone, after inactivity+grace)</button>
+    <button id="activateSuccession">Activate succession (beneficiary only)</button>
+  </div>
+  <div id="positionOut"></div>
+  <p class="hint">A heartbeat during grace revives a dormant position. Succession transfers the
+  PositionManager NFT only if the owner pre-approved the hook; otherwise it records the claim.</p>
+  <div id="mockClock" hidden>
+    <label for="advanceDays">Mock clock: advance days (mock mode only, to demo dormancy)</label>
+    <input id="advanceDays" type="number" value="400" min="0" style="max-width:10rem">
+    <button id="advance">Advance mock clock</button>
+    <span class="hint" id="mockNow"></span>
+  </div>
+</section>
+
+<section>
+  <h2>4 · Pool liveness</h2>
+  <label for="poolId">poolId (bytes32)</label>
+  <input id="poolId" placeholder="0x…" spellcheck="false">
+  <button id="poolLiveness" class="primary">Read poolLiveness(poolId)</button>
+  <div id="poolOut"></div>
+</section>
+
+<section>
+  <h2>5 · EIP-712 gasless heartbeat helper</h2>
+  <p class="hint">Owner signs <span class="mono">Heartbeat(bytes32 positionKey,uint64 nonce,uint64 deadline)</span>
+  under domain <span class="mono">{name:"DormantLiquidityHook", version:"1", chainId, verifyingContract: hook}</span>;
+  any keeper can then relay <span class="mono">heartbeatWithSignature(positionKey, deadline, v, r, s)</span>.
+  The nonce is read from <span class="mono">registrations(positionKey).heartbeatNonce</span> (real mode).</p>
+  <div class="grid">
+    <div><label for="eipNonce">nonce</label><input id="eipNonce" type="number" value="0" min="0"></div>
+    <div><label for="eipDeadlineMin">deadline (minutes from now)</label><input id="eipDeadlineMin" type="number" value="60" min="1"></div>
+  </div>
+  <button id="eipFetchNonce">Fetch nonce from chain</button>
+  <button id="eipPreview">Preview typed-data JSON</button>
+  <button id="eipSign" class="primary">Sign with wallet</button>
+  <button id="eipRelay" disabled>Relay heartbeatWithSignature</button>
+  <label for="eipOut">Typed data / signature / relay args</label>
+  <textarea id="eipOut" rows="9" spellcheck="false" readonly></textarea>
+</section>
+
+<section>
+  <h2>Log</h2>
+  <div id="log" aria-live="polite"></div>
+</section>
+
+<script type="module">
+// ------------------------------------------------------------------ config
+const CHAINS = {
+  11155111: { name: "Ethereum Sepolia", explorer: "https://sepolia.etherscan.io" },
+  84532:    { name: "Base Sepolia",     explorer: "https://sepolia.basescan.org" },
+  421614:   { name: "Arbitrum Sepolia", explorer: "https://sepolia.arbiscan.io" },
+  1301:     { name: "Unichain Sepolia", explorer: null },
+  31337:    { name: "Anvil/local",      explorer: null },
+};
+const ZERO = "0x0000000000000000000000000000000000000000";
+const ZERO32 = "0x" + "00".repeat(32);
+const STATUS = ["None", "Active", "Dormant", "Succeeded", "Closed"];
+// Subset of the compiled ABI (../indexer/abi.json, from out/). Tuple
+// components for PoolKey are spelled out so viem can encode register().
+const POOL_KEY = { name: "key", type: "tuple", components: [
+  { name: "currency0", type: "address" }, { name: "currency1", type: "address" },
+  { name: "fee", type: "uint24" }, { name: "tickSpacing", type: "int24" },
+  { name: "hooks", type: "address" } ] };
+const ABI = [
+  { type: "function", name: "register", stateMutability: "nonpayable",
+    inputs: [POOL_KEY, { name: "tickLower", type: "int24" }, { name: "tickUpper", type: "int24" },
+      { name: "salt", type: "bytes32" }, { name: "beneficiary", type: "address" },
+      { name: "guardian", type: "address" }, { name: "inactivityPeriod", type: "uint64" },
+      { name: "gracePeriod", type: "uint64" }, { name: "tokenId", type: "uint256" }],
+    outputs: [{ name: "positionKey", type: "bytes32" }] },
+  { type: "function", name: "heartbeat", stateMutability: "nonpayable",
+    inputs: [{ name: "positionKey", type: "bytes32" }], outputs: [] },
+  { type: "function", name: "heartbeatWithSignature", stateMutability: "nonpayable",
+    inputs: [{ name: "positionKey", type: "bytes32" }, { name: "deadline", type: "uint64" },
+      { name: "v", type: "uint8" }, { name: "sigR", type: "bytes32" }, { name: "sigS", type: "bytes32" }],
+    outputs: [] },
+  { type: "function", name: "markDormant", stateMutability: "nonpayable",
+    inputs: [{ name: "positionKey", type: "bytes32" }], outputs: [] },
+  { type: "function", name: "activateSuccession", stateMutability: "nonpayable",
+    inputs: [{ name: "positionKey", type: "bytes32" }],
+    outputs: [{ name: "nftTransferred", type: "bool" }] },
+  { type: "function", name: "poolLiveness", stateMutability: "view",
+    inputs: [{ name: "", type: "bytes32" }],
+    outputs: [{ name: "lastSwapAt", type: "uint64" }, { name: "registeredPositions", type: "uint64" },
+      { name: "dormantPositions", type: "uint64" }, { name: "initialized", type: "bool" }] },
+  { type: "function", name: "registrations", stateMutability: "view",
+    inputs: [{ name: "positionKey", type: "bytes32" }],
+    outputs: [{ name: "owner", type: "address" }, { name: "beneficiary", type: "address" },
+      { name: "guardian", type: "address" }, { name: "poolId", type: "bytes32" },
+      { name: "tokenId", type: "uint256" }, { name: "lastHeartbeat", type: "uint64" },
+      { name: "inactivityPeriod", type: "uint64" }, { name: "gracePeriod", type: "uint64" },
+      { name: "heartbeatNonce", type: "uint64" }, { name: "status", type: "uint8" }] },
+  { type: "function", name: "claimableAt", stateMutability: "view",
+    inputs: [{ name: "positionKey", type: "bytes32" }], outputs: [{ name: "", type: "uint64" }] },
+  { type: "function", name: "isDormant", stateMutability: "view",
+    inputs: [{ name: "positionKey", type: "bytes32" }], outputs: [{ name: "", type: "bool" }] },
+  { type: "function", name: "positionKeyFor", stateMutability: "pure",
+    inputs: [{ name: "poolId", type: "bytes32" }, { name: "owner", type: "address" },
+      { name: "tickLower", type: "int24" }, { name: "tickUpper", type: "int24" },
+      { name: "salt", type: "bytes32" }],
+    outputs: [{ name: "", type: "bytes32" }] },
+];
+
+// ------------------------------------------------------------------- state
+const $ = (id) => document.getElementById(id);
+let viem = null, viemError = null, account = null, walletChainId = null;
+let signedHeartbeat = null; // { positionKey, deadline, v, r, s }
+const mock = { positions: new Map(), pools: new Map(), offsetSec: 0, txCounter: 0 };
+const mockNow = () => Math.floor(Date.now() / 1000) + mock.offsetSec;
+
+function log(msg, cls = "") {
+  const el = $("log");
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  el.append(line); el.scrollTop = el.scrollHeight;
+}
+const isAddr = (v) => /^0x[0-9a-fA-F]{40}$/.test(v ?? "");
+const isBytes32 = (v) => /^0x[0-9a-fA-F]{64}$/.test(v ?? "");
+const chainId = () => Number($("chain").value);
+const hookAddr = () => $("hook").value.trim();
+function mode() {
+  const forced = $("mockToggle").value;
+  if (forced === "mock") return "mock";
+  if (forced === "real") return "real";
+  return viem && window.ethereum ? "real" : "mock";
+}
+function refreshBanner() {
+  const m = mode(), b = $("modeBanner");
+  b.className = "banner " + (m === "mock" ? "mock" : "real");
+  b.textContent = m === "mock"
+    ? "🧪 MOCK MODE — simulated locally, fake hashes, NO transactions will be sent." +
+      (viemError ? ` (viem CDN unavailable: ${viemError})` : "") +
+      (!window.ethereum ? " (no injected wallet detected)" : "")
+    : `🟢 REAL MODE — writes go to ${CHAINS[chainId()].name} via your wallet. Check every wallet prompt.`;
+  $("mockClock").hidden = m !== "mock";
+  $("mockNow").textContent = m === "mock" ? `mock now: ${new Date(mockNow() * 1000).toISOString()}` : "";
+  $("walletInfo").textContent =
+    `Wallet: ${account ?? "not connected"}` +
+    (walletChainId ? ` · wallet chain ${walletChainId}${CHAINS[walletChainId] ? " (" + CHAINS[walletChainId].name + ")" : " (NOT in testnet allowlist)"}` : "") +
+    ` · viem: ${viem ? "loaded from CDN" : viemError ? "failed (" + viemError + ")" : "loading…"}` +
+    ` · mode: ${m}`;
+}
+
+// ------------------------------------------------------------- viem (CDN)
+async function loadViem() {
+  const urls = ["https://esm.sh/viem@2", "https://cdn.jsdelivr.net/npm/viem@2/+esm"];
+  for (const url of urls) {
+    try {
+      viem = await Promise.race([
+        import(/* @vite-ignore */ url),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("CDN timeout 8s")), 8000)),
+      ]);
+      log(`viem loaded from ${url}`, "good");
+      return;
+    } catch (e) { viemError = `${url}: ${e.message}`; log(`viem CDN failed: ${viemError}`, "err"); }
+  }
+  log("Continuing without viem: mock mode (EIP-712 signing can still use the wallet directly).", "err");
+}
+function clients() {
+  if (!viem) throw new Error("viem not loaded — real mode unavailable, use mock mode");
+  if (!window.ethereum) throw new Error("no injected wallet (window.ethereum) found");
+  const chain = { id: chainId(), name: CHAINS[chainId()].name,
+    nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
+    rpcUrls: { default: { http: [] } } };
+  const transport = viem.custom(window.ethereum);
+  return { chain,
+    pub: viem.createPublicClient({ chain, transport }),
+    wallet: viem.createWalletClient({ chain, transport }) };
+}
+async function requireRealWrite(action) {
+  if (!isAddr(hookAddr()) || hookAddr().toLowerCase() === ZERO)
+    throw new Error("set a valid hook contract address first");
+  if (!account) await connect();
+  const cid = Number(BigInt(await window.ethereum.request({ method: "eth_chainId" })));
+  walletChainId = cid;
+  if (!CHAINS[cid]) throw new Error(`wallet is on chain ${cid}, not in the testnet allowlist — refusing to write`);
+  if (cid !== chainId()) throw new Error(`wallet chain ${cid} ≠ selected ${chainId()} — switch chain first`);
+  if (!confirm(`${action}\n\nNetwork: ${CHAINS[cid].name} (testnet)\nHook: ${hookAddr()}\nFrom: ${account}\n\nContinue?`))
+    throw new Error("cancelled by user");
+}
+async function writeAndWait(functionName, args) {
+  const { pub, wallet } = clients();
+  const hash = await wallet.writeContract({ address: hookAddr(), abi: ABI, functionName, args, account });
+  const ex = CHAINS[chainId()].explorer;
+  log(`${functionName} tx: ${hash}${ex ? `  ${ex}/tx/${hash}` : ""}`);
+  const receipt = await pub.waitForTransactionReceipt({ hash });
+  log(`${functionName} ${receipt.status} in block ${receipt.blockNumber}`, receipt.status === "success" ? "good" : "err");
+  if (receipt.status !== "success") throw new Error(`${functionName} reverted`);
+  return { hash, receipt };
+}
+async function read(functionName, args) {
+  if (!isAddr(hookAddr())) throw new Error("set a valid hook contract address first");
+  return clients().pub.readContract({ address: hookAddr(), abi: ABI, functionName, args });
+}
+
+// ------------------------------------------------------------------ wallet
+async function connect() {
+  if (!window.ethereum) { log("No injected wallet found — mock mode only.", "err"); refreshBanner(); return; }
+  const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+  account = accounts[0];
+  walletChainId = Number(BigInt(await window.ethereum.request({ method: "eth_chainId" })));
+  if (!$("mockActor").dataset.touched) $("mockActor").value = account;
+  log(`connected ${account} on chain ${walletChainId}`, "good");
+  refreshBanner();
+}
+async function switchChain() {
+  if (!window.ethereum) throw new Error("no injected wallet");
+  await window.ethereum.request({ method: "wallet_switchEthereumChain",
+    params: [{ chainId: "0x" + chainId().toString(16) }] });
+  walletChainId = chainId(); refreshBanner();
+  log(`wallet switched to ${CHAINS[chainId()].name}`, "good");
+}
+
+// -------------------------------------------------------------------- mock
+async function mockHash(label) {
+  const buf = await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(`MOCK:${label}:${mock.txCounter}`));
+  return "0x" + [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function mockTx(action) {
+  mock.txCounter++;
+  const hash = await mockHash(action);
+  log(`[MOCK] ${action} — simulated tx ${hash} (not on any chain)`, "err");
+  return hash;
+}
+const mockActor = () => {
+  const a = $("mockActor").value.trim();
+  if (!isAddr(a)) throw new Error("mock actor must be a valid address");
+  return a;
+};
+function mockPool(poolId) {
+  if (!mock.pools.has(poolId))
+    mock.pools.set(poolId, { lastSwapAt: 0n, registeredPositions: 0n, dormantPositions: 0n, initialized: true });
+  return mock.pools.get(poolId);
+}
+function mockPosition(key) {
+  const p = mock.positions.get(key.toLowerCase());
+  if (!p) throw new Error("[MOCK] position not registered in this mock session (register it first)");
+  return p;
+}
+const claimableOf = (p) => p.lastHeartbeat + p.inactivityPeriod + p.gracePeriod;
+
+// --------------------------------------------------------------- form data
+function poolKeyFromForm() {
+  const key = {
+    currency0: $("currency0").value.trim(), currency1: $("currency1").value.trim(),
+    fee: Number($("fee").value), tickSpacing: Number($("tickSpacing").value),
+    hooks: $("poolHooks").value.trim() || hookAddr(),
+  };
+  if (!isAddr(key.currency0) || !isAddr(key.currency1)) throw new Error("currency0/currency1 must be addresses");
+  if (key.currency0.toLowerCase() >= key.currency1.toLowerCase())
+    throw new Error("currency0 must be numerically < currency1 (v4 PoolKey ordering)");
+  if (!isAddr(key.hooks)) throw new Error("hooks must be an address (set hook address or pool hooks)");
+  if (!Number.isInteger(key.fee) || key.fee < 0 || key.fee > 0xffffff) throw new Error("fee must be uint24");
+  if (!Number.isInteger(key.tickSpacing) || key.tickSpacing === 0) throw new Error("tickSpacing must be a non-zero int24");
+  return key;
+}
+function registerArgs() {
+  const key = poolKeyFromForm();
+  const tickLower = Number($("tickLower").value), tickUpper = Number($("tickUpper").value);
+  const salt = $("salt").value.trim() || ZERO32;
+  const beneficiary = $("beneficiary").value.trim();
+  const guardian = $("guardian").value.trim() || ZERO;
+  const inactivityDays = Number($("inactivityDays").value), graceDays = Number($("graceDays").value);
+  const tokenId = BigInt($("tokenId").value || "0");
+  if (!(tickLower < tickUpper)) throw new Error("tickLower must be < tickUpper");
+  if (!isBytes32(salt)) throw new Error("salt must be bytes32 hex (0x + 64 hex chars)");
+  if (!isAddr(beneficiary) || beneficiary.toLowerCase() === ZERO) throw new Error("beneficiary must be a non-zero address");
+  if (!isAddr(guardian)) throw new Error("guardian must be an address or blank");
+  if (inactivityDays < 30 || inactivityDays > 1825) throw new Error("inactivity must be 30–1825 days (contract bounds)");
+  if (graceDays < 7 || graceDays > 365) throw new Error("grace must be 7–365 days (contract bounds)");
+  return { key, tickLower, tickUpper, salt, beneficiary, guardian,
+    inactivityPeriod: BigInt(inactivityDays * 86400), gracePeriod: BigInt(graceDays * 86400), tokenId };
+}
+async function deriveIds() {
+  const { key, tickLower, tickUpper, salt } = registerArgs();
+  if (mode() === "real") {
+    if (!viem) throw new Error("viem not loaded");
+    const owner = account ?? (await connect(), account);
+    if (!owner) throw new Error("connect wallet to derive positionKey (owner = caller)");
+    // PoolId = keccak256(abi.encode(poolKey)) — 5 static words (v4 PoolIdLibrary).
+    const poolId = viem.keccak256(viem.encodeAbiParameters([POOL_KEY], [key]));
+    const positionKey = await read("positionKeyFor", [poolId, owner, tickLower, tickUpper, salt]);
+    return { poolId, positionKey };
+  }
+  const poolId = await mockHash("pool:" + JSON.stringify(key));
+  const positionKey = await mockHash(`pos:${poolId}:${mockActor()}:${tickLower}:${tickUpper}:${salt}`);
+  log("[MOCK] poolId/positionKey are SHA-256 stand-ins, not the real keccak derivations.", "err");
+  return { poolId, positionKey };
+}
+function showDerived({ poolId, positionKey }) {
+  $("derived").textContent = `poolId=${poolId}  positionKey=${positionKey}`;
+  $("poolId").value = poolId; $("positionKey").value = positionKey;
+}
+const positionKeyInput = () => {
+  const k = $("positionKey").value.trim();
+  if (!isBytes32(k)) throw new Error("positionKey must be bytes32 hex");
+  return k;
+};
+const fmtTs = (sec) => sec ? `${sec} (${new Date(Number(sec) * 1000).toISOString()})` : "—";
+function renderTable(el, rows) {
+  el.innerHTML = "";
+  const t = document.createElement("table");
+  for (const [k, v] of rows) {
+    const tr = t.insertRow();
+    tr.insertCell().textContent = k;
+    const c = tr.insertCell(); c.className = "mono"; c.textContent = String(v);
+  }
+  el.append(t);
+}
+
+// ----------------------------------------------------------------- actions
+async function doRegister() {
+  const a = registerArgs();
+  const ids = await deriveIds(); showDerived(ids);
+  if (mode() === "mock") {
+    const owner = mockActor();
+    if (a.beneficiary.toLowerCase() === owner.toLowerCase()) throw new Error("[MOCK] beneficiary must differ from owner");
+    const existing = mock.positions.get(ids.positionKey.toLowerCase());
+    if (existing && ["Active", "Dormant"].includes(existing.status)) throw new Error("[MOCK] AlreadyRegistered");
+    mock.positions.set(ids.positionKey.toLowerCase(), {
+      owner, beneficiary: a.beneficiary, guardian: a.guardian, poolId: ids.poolId,
+      tokenId: a.tokenId, lastHeartbeat: BigInt(mockNow()),
+      inactivityPeriod: a.inactivityPeriod, gracePeriod: a.gracePeriod,
+      heartbeatNonce: 0n, status: "Active" });
+    mockPool(ids.poolId).registeredPositions++;
+    await mockTx(`register positionKey=${ids.positionKey}`);
+    return;
+  }
+  await requireRealWrite("Register position for succession");
+  if (a.beneficiary.toLowerCase() === account.toLowerCase()) throw new Error("beneficiary must differ from owner (you)");
+  await writeAndWait("register", [a.key, a.tickLower, a.tickUpper, a.salt,
+    a.beneficiary, a.guardian, a.inactivityPeriod, a.gracePeriod, a.tokenId]);
+}
+async function doLookup() {
+  const key = positionKeyInput();
+  let r, claimable = null, dormant = null;
+  if (mode() === "mock") {
+    const p = mockPosition(key);
+    r = [p.owner, p.beneficiary, p.guardian, p.poolId, p.tokenId, p.lastHeartbeat,
+      p.inactivityPeriod, p.gracePeriod, p.heartbeatNonce, STATUS.indexOf(p.status)];
+    claimable = claimableOf(p); dormant = BigInt(mockNow()) >= claimable && ["Active", "Dormant"].includes(p.status);
+    log("[MOCK] registration read from local simulation.", "err");
+  } else {
+    r = await read("registrations", [key]);
+    if (STATUS[Number(r[9])] !== "None") {
+      claimable = await read("claimableAt", [key]);
+      dormant = await read("isDormant", [key]);
+    }
+  }
+  renderTable($("positionOut"), [
+    ["status", STATUS[Number(r[9])] ?? r[9]], ["owner", r[0]], ["beneficiary", r[1]],
+    ["guardian", r[2]], ["poolId", r[3]], ["tokenId", r[4]],
+    ["lastHeartbeat", fmtTs(r[5])], ["inactivityPeriod (s)", r[6]], ["gracePeriod (s)", r[7]],
+    ["heartbeatNonce", r[8]], ["claimableAt", claimable != null ? fmtTs(claimable) : "—"],
+    ["isDormant (time elapsed)", dormant ?? "—"],
+  ]);
+  $("eipNonce").value = String(r[8]);
+}
+async function doHeartbeat() {
+  const key = positionKeyInput();
+  if (mode() === "mock") {
+    const p = mockPosition(key), actor = mockActor();
+    if (![p.owner.toLowerCase(), p.guardian.toLowerCase()].includes(actor.toLowerCase()))
+      throw new Error("[MOCK] NotOwner: actor is neither owner nor guardian");
+    if (p.status === "Dormant") { p.status = "Active"; mockPool(p.poolId).dormantPositions--; }
+    if (!["Active"].includes(p.status)) throw new Error(`[MOCK] WrongStatus: ${p.status}`);
+    p.lastHeartbeat = BigInt(mockNow());
+    await mockTx(`heartbeat ${key} by ${actor}`);
+    return;
+  }
+  await requireRealWrite("Heartbeat (proof of life)");
+  await writeAndWait("heartbeat", [key]);
+}
+async function doMarkDormant() {
+  const key = positionKeyInput();
+  if (mode() === "mock") {
+    const p = mockPosition(key);
+    if (p.status === "Dormant") { log("[MOCK] already Dormant (contract no-ops)."); return; }
+    if (p.status !== "Active") throw new Error(`[MOCK] WrongStatus: ${p.status}`);
+    if (BigInt(mockNow()) < claimableOf(p))
+      throw new Error(`[MOCK] NotYetDormant: claimable at ${fmtTs(claimableOf(p))} — advance the mock clock`);
+    p.status = "Dormant"; mockPool(p.poolId).dormantPositions++;
+    await mockTx(`markDormant ${key}`);
+    return;
+  }
+  await requireRealWrite("Mark position dormant");
+  await writeAndWait("markDormant", [key]);
+}
+async function doActivate() {
+  const key = positionKeyInput();
+  if (mode() === "mock") {
+    const p = mockPosition(key), actor = mockActor();
+    if (actor.toLowerCase() !== p.beneficiary.toLowerCase())
+      throw new Error("[MOCK] NotBeneficiary: set mock actor to the beneficiary to demo this");
+    if (BigInt(mockNow()) < claimableOf(p)) throw new Error("[MOCK] NotYetDormant");
+    if (!["Active", "Dormant"].includes(p.status)) throw new Error(`[MOCK] WrongStatus: ${p.status}`);
+    if (p.status === "Dormant") mockPool(p.poolId).dormantPositions--;
+    p.status = "Succeeded";
+    await mockTx(`activateSuccession ${key} (nftTransferred=${p.tokenId !== 0n ? "only if pre-approved on PositionManager" : "false, registry-only"})`);
+    return;
+  }
+  await requireRealWrite("Activate succession as beneficiary");
+  await writeAndWait("activateSuccession", [key]);
+}
+async function doPoolLiveness() {
+  const poolId = $("poolId").value.trim();
+  if (!isBytes32(poolId)) throw new Error("poolId must be bytes32 hex");
+  let r;
+  if (mode() === "mock") {
+    const p = mock.pools.get(poolId) ?? { lastSwapAt: 0n, registeredPositions: 0n, dormantPositions: 0n, initialized: false };
+    r = [p.lastSwapAt, p.registeredPositions, p.dormantPositions, p.initialized];
+    log("[MOCK] poolLiveness from local simulation (lastSwapAt only moves on real swaps).", "err");
+  } else r = await read("poolLiveness", [poolId]);
+  renderTable($("poolOut"), [
+    ["initialized", r[3]], ["lastSwapAt", fmtTs(r[0])],
+    ["registeredPositions", r[1]], ["dormantPositions", r[2]],
+  ]);
+}
+
+// ------------------------------------------------------------------ EIP-712
+function typedData() {
+  const key = positionKeyInput();
+  if (!isAddr(hookAddr())) throw new Error("set hook address (EIP-712 verifyingContract)");
+  const nonce = BigInt($("eipNonce").value || "0");
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + Number($("eipDeadlineMin").value) * 60);
+  return {
+    domain: { name: "DormantLiquidityHook", version: "1", chainId: chainId(), verifyingContract: hookAddr() },
+    types: { Heartbeat: [
+      { name: "positionKey", type: "bytes32" }, { name: "nonce", type: "uint64" },
+      { name: "deadline", type: "uint64" } ] },
+    primaryType: "Heartbeat",
+    message: { positionKey: key, nonce, deadline },
+  };
+}
+const typedDataJson = (td) => JSON.stringify(td, (_, v) => typeof v === "bigint" ? v.toString() : v, 2);
+async function doEipSign() {
+  const td = typedData();
+  if (!window.ethereum) throw new Error("signing needs an injected wallet (mock mode cannot sign)");
+  if (!account) await connect();
+  let signature;
+  if (viem && mode() === "real") {
+    signature = await clients().wallet.signTypedData({ account, ...td });
+  } else {
+    // Raw EIP-712 via wallet — works even when the viem CDN failed. This is a
+    // real signature over the previewed payload; it sends no transaction.
+    const payload = { ...td, types: { EIP712Domain: [
+      { name: "name", type: "string" }, { name: "version", type: "string" },
+      { name: "chainId", type: "uint256" }, { name: "verifyingContract", type: "address" } ],
+      ...td.types } };
+    signature = await window.ethereum.request({ method: "eth_signTypedData_v4",
+      params: [account, typedDataJson(payload)] });
+  }
+  if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error("unexpected signature format");
+  const r = "0x" + signature.slice(2, 66), s = "0x" + signature.slice(66, 130);
+  let v = parseInt(signature.slice(130, 132), 16);
+  if (v < 27) v += 27;
+  signedHeartbeat = { positionKey: td.message.positionKey, deadline: td.message.deadline, v, r, s };
+  $("eipOut").value = typedDataJson(td) + `\n\nsignature: ${signature}\n` +
+    `heartbeatWithSignature args:\n  positionKey=${signedHeartbeat.positionKey}\n` +
+    `  deadline=${signedHeartbeat.deadline}\n  v=${v}\n  sigR=${r}\n  sigS=${s}`;
+  $("eipRelay").disabled = false;
+  log(`EIP-712 heartbeat signed by ${account} (nonce ${td.message.nonce}, deadline ${fmtTs(td.message.deadline)}). ` +
+      "Anyone may relay it before the deadline; relaying is a separate transaction.", "good");
+}
+async function doEipRelay() {
+  if (!signedHeartbeat) throw new Error("sign first");
+  const { positionKey, deadline, v, r, s } = signedHeartbeat;
+  if (mode() === "mock") {
+    const p = mockPosition(positionKey);
+    if (BigInt(mockNow()) > deadline) throw new Error("[MOCK] SignatureExpired");
+    p.heartbeatNonce++; p.lastHeartbeat = BigInt(mockNow());
+    if (p.status === "Dormant") { p.status = "Active"; mockPool(p.poolId).dormantPositions--; }
+    await mockTx(`heartbeatWithSignature ${positionKey} (signature NOT verified in mock)`);
+    return;
+  }
+  await requireRealWrite("Relay signed heartbeat (heartbeatWithSignature)");
+  await writeAndWait("heartbeatWithSignature", [positionKey, deadline, v, r, s]);
+}
+
+// --------------------------------------------------------------------- init
+const wrap = (fn) => async () => { try { await fn(); } catch (e) { log(e.message ?? String(e), "err"); } refreshBanner(); };
+$("connect").onclick = wrap(connect);
+$("switchChain").onclick = wrap(switchChain);
+$("deriveKey").onclick = wrap(async () => showDerived(await deriveIds()));
+$("register").onclick = wrap(doRegister);
+$("lookup").onclick = wrap(doLookup);
+$("heartbeat").onclick = wrap(doHeartbeat);
+$("markDormant").onclick = wrap(doMarkDormant);
+$("activateSuccession").onclick = wrap(doActivate);
+$("poolLiveness").onclick = wrap(doPoolLiveness);
+$("eipFetchNonce").onclick = wrap(async () => {
+  if (mode() === "mock") { $("eipNonce").value = String(mockPosition(positionKeyInput()).heartbeatNonce); log("[MOCK] nonce from simulation.", "err"); return; }
+  const r = await read("registrations", [positionKeyInput()]);
+  $("eipNonce").value = String(r[8]); log(`heartbeatNonce = ${r[8]}`, "good");
+});
+$("eipPreview").onclick = wrap(async () => { $("eipOut").value = typedDataJson(typedData()); });
+$("eipSign").onclick = wrap(doEipSign);
+$("eipRelay").onclick = wrap(doEipRelay);
+$("advance").onclick = wrap(async () => {
+  mock.offsetSec += Number($("advanceDays").value) * 86400;
+  log(`[MOCK] clock advanced; mock now ${new Date(mockNow() * 1000).toISOString()}`, "err");
+});
+$("mockActor").addEventListener("input", () => { $("mockActor").dataset.touched = "1"; });
+for (const id of ["chain", "hook", "mockToggle"]) {
+  $(id).addEventListener("change", () => {
+    localStorage.setItem("dlh-config", JSON.stringify({ chain: $("chain").value, hook: hookAddr() }));
+    refreshBanner();
+  });
+}
+try {
+  const saved = JSON.parse(localStorage.getItem("dlh-config") ?? "{}");
+  if (saved.chain && CHAINS[saved.chain]) $("chain").value = saved.chain;
+  if (saved.hook) $("hook").value = saved.hook;
+} catch { /* ignore corrupt config */ }
+if (window.ethereum?.on) {
+  window.ethereum.on("accountsChanged", (a) => { account = a[0] ?? null; refreshBanner(); });
+  window.ethereum.on("chainChanged", (c) => { walletChainId = Number(BigInt(c)); refreshBanner(); });
+}
+refreshBanner();
+log("DormantLiquidityHook dApp ready. Testnet only; mock mode is labelled and sends nothing.");
+await loadViem();
+refreshBanner();
+</script>
+</body>
+</html>
